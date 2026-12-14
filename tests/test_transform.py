@@ -269,3 +269,17 @@ class TestPersonalApiShapes:
     def test_hr_zone_minutes_come_from_the_list_payload(self):
         out = _summarise_activity({"hrTimeInZone_1": 120.0, "hrTimeInZone_3": 600.0})
         assert out["hr_zone_minutes"] == {"z1": 2.0, "z3": 10.0}
+
+
+class TestActivityIdTypes:
+    def test_numeric_id_from_list_activities_is_accepted(self, monkeypatch):
+        import asyncio
+
+        monkeypatch.setattr(server, "connect", lambda: DetailClient())
+        result = asyncio.run(server.server.call_tool("get_activity", {"activity_id": 42}))
+        assert json.loads(result.content[0].text)["summary"]["name"] == "Test Run"
+
+    def test_non_numeric_id_is_refused(self, monkeypatch):
+        monkeypatch.setattr(server, "connect", lambda: DetailClient())
+        with pytest.raises(ToolError, match="must be a number"):
+            server.get_activity("../../x")
