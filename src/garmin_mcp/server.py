@@ -317,7 +317,7 @@ def list_activities_by_date(
 
 @read_tool
 def get_activity(
-    activity_id: str,
+    activity_id: int | str,
     include_splits: bool = False,
     include_location: bool = False,
 ) -> dict[str, Any]:
@@ -328,6 +328,9 @@ def get_activity(
         include_splits: Add the per-split breakdown Garmin stores with the activity.
         include_location: Include GPS coordinates. Off by default.
     """
+    activity_id = str(activity_id).strip()
+    if not activity_id.isdecimal():
+        raise ToolError(f"activity_id must be a number, as list_activities returns; got {activity_id!r}.")
     detail = scrub(connect().get_activity(activity_id) or {}, drop_location=not include_location)
     raw = _flatten_detail(detail)
     result: dict[str, Any] = {"summary": _summarise_activity(raw)}
