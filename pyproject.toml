@@ -15,6 +15,7 @@ test = ["pytest>=8"]
 [project.scripts]
 garmin-mcp = "garmin_mcp.server:main"
 garmin-mcp-auth = "garmin_mcp.auth:main"
+garmin-mcp-http = "garmin_mcp.remote:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -20,3 +20,7 @@ garmin_tokens*.json
 
 # Article drafts and launch material stay local; the repository is the server only.
 docs/
+
+# Server deployment secrets.
+deploy/.env
+deploy/secrets/
