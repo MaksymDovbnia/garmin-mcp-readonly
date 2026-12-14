@@ -1,0 +1,55 @@
+# garmin-mcp behind a Cloudflare Tunnel: no port is opened on the host.
+#
+#   cd deploy
+#   mkdir -p secrets && chmod 700 secrets
+#   (umask 077; printf '%s' '<Personal API key>' > secrets/garmin_personal_api_key)
+#   (umask 077; openssl rand -hex 32 > secrets/garmin_mcp_token)
+#   cp .env.example .env   # then put the tunnel token and hostname in it
+#   docker compose up -d --build
+#
+# Full walkthrough: README → "Run it on a server".
+name: garmin-mcp
+
+services:
+  garmin-mcp:
+    build: ..
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # The public hostname Cloudflare routes to this service, e.g. garmin.example.com.
+      GARMIN_MCP_ALLOWED_HOSTS: ${GARMIN_MCP_HOSTNAME:?set GARMIN_MCP_HOSTNAME in .env},garmin-mcp:8000
+    secrets:
+      - garmin_personal_api_key
+      - garmin_mcp_token
+    volumes:
+      # The 24 h bearer token cache, so a restart does not need a new token exchange.
+      - token-cache:/home/app/.cache
+    tmpfs:
+      - /tmp
+    networks: [internal]
+    # No `ports:`. Only cloudflared reaches it, over the internal network.
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on:
+      garmin-mcp:
+        condition: service_healthy
+    networks: [internal]
+
+secrets:
+  garmin_personal_api_key:
+    file: ./secrets/garmin_personal_api_key
+  garmin_mcp_token:
+    file: ./secrets/garmin_mcp_token
+
+volumes:
+  token-cache:
+
+networks:
+  internal:

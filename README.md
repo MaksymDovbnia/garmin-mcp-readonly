@@ -15,6 +15,7 @@ It reads through Garmin's official [Connect Personal API](https://developer.garm
 - [How it works](#how-it-works)
 - [Install](#install)
 - [Connect to your AI client](#connect-to-your-ai-client)
+- [Run it on a server (Claude connector)](#run-it-on-a-server-claude-connector)
 - [Tools](#tools)
 - [Why read-only](#why-read-only)
 - [Privacy and security](#privacy-and-security)
@@ -44,7 +45,7 @@ Your AI client (MCP client) ──stdin/stdout, JSON-RPC──▶ garmin-mcp (lo
 | `src/garmin_mcp/privacy.py` | `scrub()` recursively removes known account/device identifier keys and GPS coordinates from every payload. |
 | `tests/` | Unit tests, including tests that back the safety claims in this README. No network or credentials needed. |
 
-The transport is **stdio**: your AI client launches the process and talks to it over its standard input/output. The server opens no network port.
+The default transport is **stdio**: your AI client launches the process and talks to it over its standard input/output, and the server opens no network port. To reach it from the Claude apps instead, run `garmin-mcp-http` on a server; see [Run it on a server](#run-it-on-a-server-claude-connector).
 
 ## Install
 
@@ -190,6 +191,83 @@ Ask your assistant things like:
 - "How did my Body Battery and stress look this week?"
 - "Plot my step counts for the last 30 days."
 
+## Run it on a server (Claude connector)
+
+To use the tools from the Claude apps (web, desktop, mobile, Cowork) or from agents without your computer running, host the server and add it to Claude as a **custom connector**. `garmin-mcp-http` serves the same tools over [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http). Every request must carry `Authorization: Bearer <token>`, a random secret you make; anything else gets a 401 and never reaches a tool.
+
+The setup in [`deploy/`](deploy/) runs it in Docker behind a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/), so the server needs no open port and no certificate of its own: Cloudflare serves HTTPS on a hostname of a domain you already have there.
+
+```
+Claude (Anthropic's cloud) ──HTTPS + Bearer──▶ Cloudflare (garmin.example.com)
+                                                 └─ tunnel ─▶ cloudflared ─▶ garmin-mcp:8000 (container, no host port)
+                                                                              └─HTTPS GET─▶ personal.connectapi.garmin.com
+```
+
+### 1. Create the tunnel in Cloudflare
+
+1. Cloudflare dashboard → **Zero Trust** → **Networks** → **Tunnels** → **Create a tunnel** → **Cloudflared**. Name it, e.g. `garmin-mcp`.
+2. Copy the token from the install command shown (the long string after `--token`). You don't need to run that command.
+3. **Public hostname**: subdomain `garmin` (or any name) on your domain, service type `HTTP`, URL `garmin-mcp:8000`.
+4. If the domain uses **Cloudflare Access**, add an Access application for this hostname with a **Bypass** policy, or Claude's requests will hit the Access login page. The bearer token is what protects the server. Optionally add a WAF custom rule that blocks the hostname unless the source IP is in Anthropic's range `160.79.104.0/21` ([source](https://claude.com/docs/connectors/building/authentication#network-reference)) or your own IP (for Claude Code).
+
+### 2. Start it on the server
+
+Needs Docker with the Compose plugin.
+
+```bash
+git clone https://github.com/MaksymDovbnia/garmin-mcp-readonly.git
+cd garmin-mcp-readonly/deploy
+mkdir -p secrets && chmod 700 secrets
+# The Personal API key (see Install). Typed into a hidden prompt, not your shell history:
+read -rs KEY && (umask 077; printf '%s' "$KEY" > secrets/garmin_personal_api_key); unset KEY
+# The connector's bearer token:
+(umask 077; openssl rand -hex 32 > secrets/garmin_mcp_token)
+# The container runs as uid 10001 and must be able to read both files:
+sudo chown 10001:10001 secrets/*
+cp .env.example .env && chmod 600 .env   # set GARMIN_MCP_HOSTNAME and CLOUDFLARE_TUNNEL_TOKEN
+docker compose up -d --build
+docker compose ps          # garmin-mcp should be "healthy", cloudflared "running"
+```
+
+Check it from anywhere (replace the hostname):
+
+```bash
+curl https://garmin.example.com/healthz                       # {"ok": true}
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://garmin.example.com/mcp   # 401
+```
+
+### 3. Add the connector in Claude
+
+1. In Claude, open **Customize → Connectors**, click **+ Add**, then **Add custom connector**.
+2. Name `Garmin`, URL `https://garmin.example.com/mcp`.
+3. Under authentication choose **API key**, sent as **Authorization: Bearer**, and paste the contents of `secrets/garmin_mcp_token`.
+4. Save, then in a chat enable it from **+ → Connectors** and ask "check my Garmin connection".
+
+The connector is available in claude.ai, Claude Desktop, the mobile apps and Cowork. All tools are marked read-only. Claude's help page: [custom connectors](https://support.claude.com/en/articles/11175166-custom-connectors).
+
+For **Claude Code**:
+
+```bash
+claude mcp add --scope user --transport http garmin https://garmin.example.com/mcp \
+  --header "Authorization: Bearer $(cat secrets/garmin_mcp_token)"
+```
+
+### Operating it
+
+- **Key expiry.** Garmin emails you about a week before the Personal API key expires. Create a new key, write it to `secrets/garmin_personal_api_key` as above, then `docker compose restart garmin-mcp`.
+- **Rotate the bearer token** if it may have leaked: write a new one, restart, and update the connector in Claude.
+- **Update.** `git pull && docker compose up -d --build`.
+- **Logs.** `docker compose logs -f garmin-mcp` shows request lines and tool failures, never tokens or tool results.
+
+### HTTP settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GARMIN_MCP_TOKEN_FILE` | none (required) | File holding the bearer token, at least 32 characters. The server refuses to start without it. |
+| `GARMIN_MCP_HOST` | `127.0.0.1` | Address to listen on. The Docker image sets `0.0.0.0` inside its own network. |
+| `GARMIN_MCP_PORT` | `8000` | Port to listen on. |
+| `GARMIN_MCP_ALLOWED_HOSTS` | none | Comma-separated `Host` header values to accept besides loopback, e.g. `garmin.example.com`. Requests for any other host are rejected (DNS-rebinding protection). |
+
 ## Tools
 
 | Tool | Purpose |
@@ -245,14 +323,14 @@ If you need to upload workouts or log data, use a server built for that, for exa
 | Destination | What is sent | Why |
 |---|---|---|
 | Garmin (`*.garmin.com`) | Your Personal API key, exchanged for a 24-hour token, then authenticated GET requests | To fetch your own data |
-| The AI client that launched the server | The tool results (summarised, scrubbed) | That is the purpose of an MCP server |
+| The AI client that launched the server, or that connects with the bearer token in HTTP mode | The tool results (summarised, scrubbed) | That is the purpose of an MCP server |
 | Anywhere else | **Nothing** | The server has no telemetry, analytics or third-party endpoints |
 
 Be precise about the second row: **whatever a tool returns becomes part of your conversation with the assistant**, and from there goes to the model provider behind that client — for example Anthropic, OpenAI or Google, depending on the client and the model you choose — under that provider's terms. This server cannot prevent that; it can only limit what it returns. If you don't want a piece of data in a conversation, don't ask a question that fetches it.
 
 ### What the server does and doesn't do
 
-- **Runs locally over stdio.** No listening port, no remote hosting.
+- **Runs locally over stdio by default.** No listening port. The optional HTTP mode (`garmin-mcp-http`) listens on loopback unless told otherwise, refuses to start without a bearer token of at least 32 characters, compares it in constant time, and checks the `Host` header.
 - **Talks only to Garmin.** The project's own code imports no networking library. Garmin's client names a single host, `personal.connectapi.garmin.com`, and the server pins it even if `GARMIN_PERSONAL_API_BASE_URL` is set, so the key cannot be sent elsewhere.
 - **Exports no telemetry.** The MCP SDK ships OpenTelemetry instrumentation that is on by default but does nothing unless an OpenTelemetry SDK/exporter is installed. None is (only `opentelemetry-api` is), and a test fails if one ever appears in the dependency tree.
 - **Never handles your password.** The Personal API uses a key you create on Garmin Connect, which you can revoke there at any time. The key is read from a file, never from a tool argument or the environment, so it doesn't end up in client configs or transcripts.
@@ -300,7 +378,7 @@ uv run --locked --extra test pytest tests/test_safety.py -q -k PersonalApiClient
 
 **4. Watch it at runtime.** Use a network monitor (Little Snitch or LuLu on macOS, `ss`/`nethogs` on Linux) while asking your assistant a Garmin question, and confirm the only outbound connections from the server process go to `personal.connectapi.garmin.com`.
 
-**5. Or run the whole safety suite.** `tests/test_safety.py` covers check 3 above, plus the `call_readonly` guard, a check that every tool is annotated read-only, only ever touches `get_*` client methods and names no write-style call, the rule that `GARMIN_PERSONAL_API_KEY_FILE` is the only environment variable the project reads, the pinned Garmin host, and a check that no OpenTelemetry exporter is installed. See [Development](#development).
+**5. Or run the whole safety suite.** `tests/test_safety.py` covers check 3 above, plus the `call_readonly` guard, a check that every tool is annotated read-only, only ever touches `get_*` client methods and names no write-style call, the rule that `GARMIN_PERSONAL_API_KEY_FILE` is the only environment variable the tools read (the HTTP mode adds only the settings listed under [HTTP settings](#http-settings)), the pinned Garmin host, and a check that no OpenTelemetry exporter is installed. See [Development](#development).
 
 ### Reporting a vulnerability
 

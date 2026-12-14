@@ -461,9 +461,13 @@ class TestNoNetworkInOwnCode:
                 found += [f"{path.name}: {m}" for m in mods if m.split(".")[0] in NETWORK_MODULES]
         assert not found, f"networking imports in project code: {found}"
 
-    def test_only_documented_env_var_is_read(self):
-        names = set().union(*(env_reads(path.read_text()) for path in SRC.glob("*.py")))
-        assert names == {"GARMIN_PERSONAL_API_KEY_FILE"}
+    def test_only_documented_env_vars_are_read(self):
+        core = set().union(*(env_reads(p.read_text()) for p in SRC.glob("*.py") if p.name != "remote.py"))
+        assert core == {"GARMIN_PERSONAL_API_KEY_FILE"}
+        # The HTTP transport's own settings, documented in the README. None holds a secret.
+        assert env_reads((SRC / "remote.py").read_text()) == {
+            "GARMIN_MCP_TOKEN_FILE", "GARMIN_MCP_HOST", "GARMIN_MCP_PORT", "GARMIN_MCP_ALLOWED_HOSTS",
+        }
 
 
 class TestPersonalApiClientIsReadOnly:
