@@ -7,11 +7,14 @@ build/
 *.egg-info/
 .env
 
-# Never commit Garmin OAuth tokens, even if someone points GARMINTOKENS here.
-# The token file written by garminconnect is garmin_tokens.json.
-.garminconnect/
+# Never commit Garmin secrets, even if someone points GARMIN_PERSONAL_API_KEY_FILE here:
+# the Personal API key file and the cached bearer token.
+*personal-api-key*
+*bearer-token*.json
 tokens/
 *.token
+# Left over from versions that used garminconnect.
+.garminconnect/
 garmin_tokens*.json
 .DS_Store
 

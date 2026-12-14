@@ -187,3 +187,85 @@ class TestFlattenDetail:
     def test_alternate_key_names_are_understood(self):
         out = _summarise_activity({"averagePower": 200, "normalizedPower": 230, "trainingEffect": 2.0})
         assert (out["avg_power_w"], out["normalized_power_w"], out["training_effect_aerobic"]) == (200, 230, 2.0)
+
+
+class TestRanges:
+    def test_chunks_cover_the_range_without_overlap(self):
+        from garmin_mcp.server import _chunks
+
+        pieces = _chunks(date(2026, 1, 1), date(2026, 3, 1), 28)
+        assert pieces == [("2026-01-01", "2026-01-28"), ("2026-01-29", "2026-02-25"), ("2026-02-26", "2026-03-01")]
+
+    def test_reversed_and_overlong_ranges_are_refused(self):
+        from garmin_mcp.server import _span
+
+        with pytest.raises(ToolError, match="before"):
+            _span("2026-02-01", "2026-01-01")
+        with pytest.raises(ToolError, match="366"):
+            _span("2024-01-01", "2026-01-01")
+
+
+class RangeClient:
+    def __init__(self):
+        self.calls = []
+
+    def get_daily_steps(self, lo, hi):
+        self.calls.append((lo, hi))
+        return [{"calendarDate": lo, "totalSteps": 1}]
+
+    def get_daily_stress(self, lo, hi):
+        return [{"calendarDate": lo, "values": {"overallStressLevel": 30}}]
+
+    def get_daily_body_battery(self, lo, hi):
+        return [
+            {
+                "date": lo,
+                "charged": 60,
+                "drained": 55,
+                "bodyBatteryValueDescriptorDTOList": [
+                    {"bodyBatteryValueDescriptorIndex": 0, "bodyBatteryValueDescriptorKey": "timestamp"},
+                    {"bodyBatteryValueDescriptorIndex": 1, "bodyBatteryValueDescriptorKey": "bodyBatteryLevel"},
+                ],
+                "bodyBatteryValuesArray": [[1, 40], [2, 90], [3, 25], [4, None]],
+                "endOfDayBodyBatteryDynamicFeedbackEvent": {"feedbackLongType": "GOOD_DAY"},
+            }
+        ]
+
+    def get_daily_sleep(self, day):
+        return {
+            "userProfilePK": 9,
+            "sleepTimeSeconds": 27000,
+            "deepSleepSeconds": 5400,
+            "averageSpO2Value": 95.0,
+            "sleepScores": {"overall": {"value": 82, "qualifierKey": "GOOD"}},
+        }
+
+
+class TestPersonalApiShapes:
+    @pytest.fixture(autouse=True)
+    def _client(self, monkeypatch):
+        self.client = RangeClient()
+        monkeypatch.setattr(server, "connect", lambda: self.client)
+
+    def test_steps_over_28_days_are_fetched_in_chunks(self):
+        out = server.get_steps_range("2026-01-01", "2026-03-01")
+        assert len(self.client.calls) == 3 and len(out) == 3
+
+    def test_stress_values_are_flattened_per_day(self):
+        assert server.get_stress("2026-01-01", "2026-01-02") == [{"date": "2026-01-01", "overallStressLevel": 30}]
+
+    def test_body_battery_levels_are_summarised(self):
+        (day,) = server.get_body_battery("2026-01-01", "2026-01-01")
+        assert day == {
+            "date": "2026-01-01", "charged": 60, "drained": 55,
+            "highest": 90, "lowest": 25, "latest": 25, "feedback": "GOOD_DAY",
+        }
+
+    def test_sleep_reads_the_dto_returned_directly(self):
+        out = server.get_sleep("2026-01-01")
+        assert (out["score"], out["total_hours"], out["deep_hours"], out["avg_spo2"]) == (82, 7.5, 1.5, 95.0)
+        assert "userProfilePK" not in json.dumps(out)
+
+    def test_hr_zone_minutes_come_from_the_list_payload(self):
+        out = _summarise_activity({"hrTimeInZone_1": 120.0, "hrTimeInZone_3": 600.0})
+        assert out["hr_zone_minutes"] == {"z1": 2.0, "z3": 10.0}

@@ -1,54 +1,58 @@
-"""One-time interactive sign-in that writes a reusable token store.
+"""One-time setup that stores your Garmin Personal API key.
 
-This is a terminal program the user runs themselves. It is intentionally kept
-out of the MCP server: the password is typed by a human into a hidden prompt,
-used once to mint tokens, and never written to disk, config or environment.
+This is a terminal program the user runs themselves. The key is created on Garmin
+Connect, pasted into a hidden prompt, checked against Garmin, and written to a file
+readable only by you. It is never echoed, logged or put in the environment.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from getpass import getpass
 
-from garminconnect import Garmin
+from garmin_personal_api import PersonalApiAuthenticator
 
-from .client import token_dir
+from .client import BASE_URL, KEY_PAGE, _brief, key_file, token_cache_file
 
 
 def main() -> int:
-    path = token_dir()
-    print(f"Signing in to Garmin Connect. Tokens will be written to {path}")
-    print("Your password is used once to mint tokens and is never stored.\n")
+    path = key_file()
+    print("Store a Garmin Connect Personal API key for garmin-mcp.")
+    print(f"Create a key at {KEY_PAGE} (it is shown only once).")
+    print(f"It will be saved to {path}, readable only by you.\n")
 
-    email = input("Garmin email: ").strip()
-    password = getpass("Garmin password (hidden): ")
-    if not email or not password:
-        print("Email and password are both required.", file=sys.stderr)
+    key = getpass("Personal API key (hidden): ").strip()
+    if not key:
+        print("No key entered.", file=sys.stderr)
         return 2
 
-    garmin = Garmin(
-        email=email,
-        password=password,
-        prompt_mfa=lambda: input("MFA code: ").strip(),
-    )
-
+    authenticator = PersonalApiAuthenticator(bearer_token_cache_file=token_cache_file())
+    authenticator.base_url = BASE_URL
     try:
-        garmin.login(str(path))
+        authenticator.obtain_token(key, force_refresh=True)
     except Exception as exc:  # noqa: BLE001 - this is the CLI's error boundary
-        print(f"\nLogin failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"\nGarmin did not accept the key ({_brief(exc)}).", file=sys.stderr)
         return 1
     finally:
-        del password
+        authenticator.close()
 
-    path.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        path.chmod(0o700)
+        path.parent.chmod(0o700)
     except OSError:
         pass
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(key + "\n")
+    os.chmod(path, 0o600)  # O_CREAT's mode does not apply to an existing file
+    del key
 
-    print(f"\nSuccess. Tokens stored in {path}")
-    print("Garmin tokens stay valid for roughly a year; re-run this if the "
-          "server reports they were rejected.")
+    print(f"\nSuccess. Key stored in {path}.")
+    print(
+        "The key expires on the date you chose when creating it; Garmin emails you "
+        "about a week before. Then create a new key and run this again."
+    )
     return 0
 
 

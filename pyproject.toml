@@ -1,12 +1,12 @@
 [project]
 name = "garmin-mcp"
 version = "0.1.0"
-description = "Read-only MCP server exposing your own Garmin Connect data to AI assistants, using token-only auth."
+description = "Read-only MCP server exposing your own Garmin Connect data to AI assistants, through Garmin's official Personal API."
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
     "mcp>=2.2,<3",
-    "garminconnect==0.3.16",
+    "garmin-connect-personal-api-python==1.1.0",
 ]
 
 [project.optional-dependencies]

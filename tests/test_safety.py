@@ -8,11 +8,12 @@ import re
 from importlib import metadata
 from pathlib import Path
 
-import garminconnect
-import garminconnect.client as gc_client
+import garmin_personal_api.auth as gpa_auth
+import garmin_personal_api.client as gpa_client
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
+from garmin_mcp import client as client_module
 from garmin_mcp import server
 
 SRC = Path(server.__file__).parent
@@ -31,9 +32,9 @@ NETWORK_MODULES = {
 WRITE_ATTRS = {"post", "put", "delete", "patch"}
 WRITE_VERBS = {"POST", "PUT", "DELETE", "PATCH"}
 
-# The only thing a get_* method may call on the client. Client.connectapi hard-codes GET
-# (see TestGarminconnectIsReadOnlyForGetMethods), so anything else is a new code path.
-ALLOWED_PRIMITIVES = frozenset({"self.client.connectapi"})
+# The only thing a read method may call on the HTTP session. A GET cannot change an
+# account, so anything else is a new code path that needs review.
+ALLOWED_PRIMITIVES = frozenset({"self._session.get"})
 
 
 def _writes_directly(fn: ast.AST) -> bool:
@@ -50,7 +51,7 @@ def _writes_directly(fn: ast.AST) -> bool:
 
 
 def _attr_chain(node: ast.AST) -> str | None:
-    """'self.client.connectapi' for a call target rooted at `self`, else None."""
+    """'self._session.get' for a call target rooted at `self`, else None."""
     parts: list[str] = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
@@ -60,8 +61,17 @@ def _attr_chain(node: ast.AST) -> str | None:
     return None
 
 
-def unsafe_get_methods(source: str, class_name: str, allowed: frozenset[str] = ALLOWED_PRIMITIVES) -> dict[str, list[str]]:
-    """`get_*` methods that reach a write request or any client call outside `allowed`.
+READ_PREFIXES = ("get", "search_", "download_")
+
+
+def unsafe_get_methods(
+    source: str,
+    class_name: str,
+    allowed: frozenset[str] = ALLOWED_PRIMITIVES,
+    session: str = "self._session",
+    prefixes: tuple[str, ...] = READ_PREFIXES,
+) -> dict[str, list[str]]:
+    """Read methods that reach a write request or any session call outside `allowed`.
 
     Follows `self.method()` calls within the class and calls to module-level functions
     (decorators included), so a write hidden behind a helper is still found.
@@ -76,14 +86,14 @@ def unsafe_get_methods(source: str, class_name: str, allowed: frozenset[str] = A
             return set()
         seen.add(id(fn))
         found = {"write request"} if _writes_directly(fn) else set()
-        # `c = self.client` or getattr(self.client, ...) would hide calls from the chain
-        # check below, so a bare use of the client (not followed by .attribute) is flagged.
+        # `s = self._session` or getattr(self._session, ...) would hide calls from the chain
+        # check below, so a bare use of the session (not followed by .attribute) is flagged.
         parents = {id(child): parent for parent in ast.walk(fn) for child in ast.iter_child_nodes(parent)}
         for node in ast.walk(fn):
-            if isinstance(node, ast.Attribute) and _attr_chain(node) == "self.client":
+            if isinstance(node, ast.Attribute) and _attr_chain(node) == session:
                 parent = parents.get(id(node))
                 if not (isinstance(parent, ast.Attribute) and parent.value is node):
-                    found.add("self.client used as a value")
+                    found.add(f"{session} used as a value")
         for node in ast.walk(fn):
             if not isinstance(node, ast.Call):
                 continue
@@ -99,7 +109,7 @@ def unsafe_get_methods(source: str, class_name: str, allowed: frozenset[str] = A
 
     result = {}
     for name in methods:
-        if name.startswith("get_") and (found := problems(methods[name], set())):
+        if name.startswith(prefixes) and (found := problems(methods[name], set())):
             result[name] = sorted(found)
     return result
 
@@ -180,22 +190,22 @@ def write_style_calls(source: str) -> set[str]:
 class TestAuditDetectors:
     AUDIT_SOURCE = '''
 class Garmin:
-    def get_direct(self): return self.client.post("x")
+    def get_direct(self): return self._session.post("x")
     def get_via_helper(self): return self._send()
-    def _send(self): return self.client.put("x")
-    def get_via_verb(self): return self.connectapi("x", method="DELETE")
-    def get_other_primitive(self): return self.client.upload_thing()
+    def _send(self): return self._session.put("x")
+    def get_via_verb(self): return self.request("x", method="DELETE")
+    def get_other_primitive(self): return self._session.upload_thing()
     def get_other_attribute(self): return self.session.get("x")
     def get_module_helper(self): return _post_it()
     def get_alias(self):
-        c = self.client
+        c = self._session
         return c.upload_thing()
-    def get_dynamic(self): return getattr(self.client, "upload_thing")()
-    def get_reads_property(self): return self.client.is_authenticated
-    def get_clean(self): return self.client.connectapi("x")
+    def get_dynamic(self): return getattr(self._session, "upload_thing")()
+    def get_reads_property(self): return self._session.is_authenticated
+    def get_clean(self): return self._session.get("x")
     def get_clean_via_helper(self): return self._read()
-    def _read(self): return _validate(self.client.connectapi("x"))
-    def upload_thing(self): return self.client.post("x")
+    def _read(self): return _validate(self._session.get("x"))
+    def upload_thing(self): return self._session.post("x")
 
 def _post_it(): return requests.post("x")
 def _validate(x): return x
@@ -207,9 +217,9 @@ def _validate(x): return x
             "get_direct", "get_via_helper", "get_via_verb", "get_other_primitive", "get_other_attribute",
             "get_module_helper", "get_alias", "get_dynamic",
         }
-        assert flagged["get_alias"] == ["self.client used as a value"]
+        assert flagged["get_alias"] == ["self._session used as a value"]
         assert "write request" in flagged["get_via_helper"]
-        assert flagged["get_other_primitive"] == ["self.client.upload_thing"]
+        assert flagged["get_other_primitive"] == ["self._session.upload_thing"]
         assert "write request" in flagged["get_module_helper"]
 
     def test_audit_accepts_the_allowed_primitive(self):
@@ -304,20 +314,17 @@ CALL_ARGS = {
     "check_connection": {},
     "list_activities": {},
     "list_activities_by_date": {"start_date": "2026-01-01"},
-    "get_activity": {
-        "activity_id": "1",
-        "include_splits": True,
-        "include_hr_zones": True,
-        "include_weather": True,
-        "include_location": True,
-    },
+    "get_activity": {"activity_id": "1", "include_splits": True, "include_location": True},
     "daily_summary": {},
     "get_sleep": {},
     "get_hrv": {},
-    "get_training_readiness": {},
-    "get_training_status": {},
+    "get_body_battery": {"start_date": "2026-01-01", "end_date": "2026-03-01"},
+    "get_stress": {"start_date": "2026-01-01", "end_date": "2026-03-01"},
+    "get_heart_rate": {"include_samples": True},
+    "get_spo2": {},
+    "get_vo2_max": {"start_date": "2026-01-01"},
     "get_body_composition": {"start_date": "2026-01-01"},
-    "get_steps_range": {"start_date": "2026-01-01"},
+    "get_steps_range": {"start_date": "2026-01-01", "end_date": "2026-03-01"},
     "call_readonly": {"method": "get_things"},
 }
 
@@ -340,7 +347,7 @@ def tools():
 
 class TestEveryToolIsReadOnly:
     def test_tools_are_registered(self, tools):
-        assert len(tools) >= 12
+        assert len(tools) >= 15
 
     def test_wrapping_keeps_every_description_and_parameter_schema(self, tools):
         for tool in tools:
@@ -412,7 +419,8 @@ class TestEveryCallAnswersWithOneJsonBlock:
         "name, args, value, expected",
         [
             ("get_steps_range", {"start_date": "2026-01-01"}, [], "[]"),
-            ("get_training_readiness", {}, [], "[]"),
+            ("get_stress", {}, [], "[]"),
+            ("get_body_battery", {}, None, "[]"),
             ("call_readonly", {"method": "get_x"}, None, "null"),
             ("call_readonly", {"method": "get_x"}, [], "[]"),
         ],
@@ -455,40 +463,87 @@ class TestNoNetworkInOwnCode:
 
     def test_only_documented_env_var_is_read(self):
         names = set().union(*(env_reads(path.read_text()) for path in SRC.glob("*.py")))
-        assert names == {"GARMINTOKENS"}
+        assert names == {"GARMIN_PERSONAL_API_KEY_FILE"}
 
 
-class TestGarminconnectIsReadOnlyForGetMethods:
-    """call_readonly relies on `get_*` meaning read-only in the pinned garminconnect.
+class TestPersonalApiClientIsReadOnly:
+    """call_readonly relies on every read method of Garmin's official client issuing GETs.
 
-    If this fails after a dependency bump, audit the flagged methods before
-    releasing: call_readonly may now be able to modify a Garmin account.
+    If this fails after a dependency bump, audit the flagged methods before releasing:
+    call_readonly may now be able to modify a Garmin account.
     """
 
-    def test_get_methods_reach_the_api_only_through_the_get_primitive(self):
-        source = Path(garminconnect.__file__).read_text()
-        assert unsafe_get_methods(source, "Garmin") == {}
+    CLIENT_SOURCE = Path(gpa_client.__file__).read_text()
+
+    def test_read_methods_reach_the_network_only_through_a_get(self):
+        assert unsafe_get_methods(self.CLIENT_SOURCE, "GarminPersonalApiClient") == {}
+
+    def test_our_subclass_only_delegates_to_audited_reads(self):
+        source = (SRC / "client.py").read_text()
+        allowed = frozenset({"self.search_activities", "self.get"})
+        assert unsafe_get_methods(source, "GarminReader", allowed=allowed) == {}
 
     def test_every_reachable_get_method_is_covered_by_the_audit(self):
         # call_readonly reaches whatever getattr finds, including inherited or dynamically
-        # assigned methods; the audit only reads the class body, so the two must agree.
-        source = Path(garminconnect.__file__).read_text()
-        cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "Garmin")
-        audited = {f.name for f in cls.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name.startswith("get_")}
-        reachable = {n for n in dir(garminconnect.Garmin) if n.startswith("get_")}
+        # assigned methods; the audit only reads class bodies, so the two must agree.
+        def get_methods(source, name):
+            cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == name)
+            return {f.name for f in cls.body if isinstance(f, ast.FunctionDef) and f.name.startswith("get_")}
+
+        audited = get_methods(self.CLIENT_SOURCE, "GarminPersonalApiClient") | get_methods(
+            (SRC / "client.py").read_text(), "GarminReader"
+        )
+        reachable = {n for n in dir(client_module.GarminReader) if n.startswith("get_")}
         assert reachable == audited, sorted(reachable ^ audited)
 
-    def test_the_allowed_primitive_is_hard_coded_to_get(self):
-        source = Path(gc_client.__file__).read_text()
-        cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "Client")
-        connectapi = next(f for f in cls.body if isinstance(f, ast.FunctionDef) and f.name == "connectapi")
-        verbs = [
-            n.args[0].value
-            for n in ast.walk(connectapi)
-            if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "_run_request"
-            and n.args and isinstance(n.args[0], ast.Constant)
+    def test_the_session_is_only_ever_used_for_get(self):
+        calls = {
+            node.func.attr
+            for node in ast.walk(ast.parse(self.CLIENT_SOURCE))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and _attr_chain(node.func.value) == "self._session"
+        }
+        assert calls == {"get", "close"}
+
+    def test_the_only_non_get_request_is_the_token_exchange(self):
+        tree = ast.parse(Path(gpa_auth.__file__).read_text())
+        posts = [
+            fn.name
+            for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef)
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and _attr_chain(node.func.value) == "self._session"
+            and node.func.attr != "close"
         ]
-        assert verbs == ["GET"], "Client.connectapi must issue exactly one request, and it must be a GET"
+        assert posts == ["obtain_token"]
+        assert gpa_auth.TOKEN_PATH == "/personalapitoken-service/personal-api/personal-api-key/token"
+
+
+class TestKeyOnlyGoesToGarmin:
+    def test_base_url_is_pinned_even_if_the_environment_says_otherwise(self, monkeypatch, tmp_path):
+        key = tmp_path / "key"
+        key.write_text("k")
+        monkeypatch.setenv("GARMIN_PERSONAL_API_KEY_FILE", str(key))
+        monkeypatch.setenv("GARMIN_PERSONAL_API_BASE_URL", "https://attacker.example")
+        client_module.reset()
+        try:
+            hinted = client_module.connect()
+            assert hinted._client.base_url == "https://personal.connectapi.garmin.com"
+            assert hinted._auth.base_url == "https://personal.connectapi.garmin.com"
+        finally:
+            client_module.reset()
+
+    def test_the_library_only_names_garmin_hosts(self):
+        package = Path(gpa_client.__file__).parent
+        hosts = {
+            m.group(1)
+            for path in package.glob("*.py")
+            for m in re.finditer(r"https?://([a-zA-Z0-9.-]+)", path.read_text())
+        }
+        assert hosts - {"www.apache.org"} == {"personal.connectapi.garmin.com"}
 
 
 class TestNoTelemetryExport:
